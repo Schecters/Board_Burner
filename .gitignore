@@ -1,0 +1,20 @@
+# Visual Studio / build output
+.vs/
+[Bb]in/
+[Oo]bj/
+*.user
+*.suo
+
+# ค่าตั้งของแต่ละเครื่อง (สร้างเองตอนเปิดโปรแกรม)
+*.cfg
+*.cfg.tmp
+
+# Log / ผลทดสอบ
+logs/
+selftest_result.txt
+boardcheck_result.txt
+
+# กุญแจ
+*.pfx
+*.snk
+*.bak
