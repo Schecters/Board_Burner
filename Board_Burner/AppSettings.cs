@@ -105,6 +105,9 @@ namespace Board_Burner
         [Category("5. Keyence"), DisplayName("รอ SN (วินาที)"), Description("หลังล้าง board แล้วรอ SN จาก Keyence นานสุดกี่วินาที")]
         public int SnWaitSeconds { get; set; } = 10;
 
+        [Category("5. Keyence"), DisplayName("รับ SN ที่มาก่อน Trigger (ms)"), Description("Keyence สแกนเสร็จก่อนโปรแกรมเห็น Trigger → ยังใช้ SN นั้นได้ถ้ามาก่อน Trigger ไม่เกินเท่านี้ (0 = ไม่รับ) — SN ซ้ำกับชิ้นก่อนจะไม่ถูกใช้")]
+        public int SnEarlyAcceptMs { get; set; } = 2000;
+
         // ---------------- Auto ----------------
         [Category("6. Auto / อื่น ๆ"), DisplayName("ต่ออุปกรณ์เองตอนเปิดโปรแกรม"), Description("เปิดโปรแกรมแล้วต่อ PLC / COM / Keyence ให้เอง และต่อใหม่เองเมื่อหลุด")]
         public bool AutoConnectOnStartup { get; set; } = true;
@@ -149,6 +152,7 @@ namespace Board_Burner
             if (!string.IsNullOrWhiteSpace(CheckExpectedValue) && !ushort.TryParse(CheckExpectedValue.Trim(), out _))
                 errors.Add("ค่าที่ต้องได้จากการเช็ก board ต้องเป็นตัวเลข 0-65535 หรือเว้นว่าง");
             if (SnWaitSeconds < 1) errors.Add("รอ SN ต้องไม่น้อยกว่า 1 วินาที");
+            if (SnEarlyAcceptMs < 0 || SnEarlyAcceptMs > 60000) errors.Add("รับ SN ที่มาก่อน Trigger ต้องอยู่ระหว่าง 0-60000 ms");
             if (string.IsNullOrWhiteSpace(ComPort)) errors.Add("ยังไม่ได้เลือก COM Port");
             return errors.Count == 0 ? null : string.Join(Environment.NewLine, errors);
         }

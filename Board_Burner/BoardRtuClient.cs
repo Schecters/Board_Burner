@@ -186,58 +186,125 @@ namespace Board_Burner
             }
         }
 
+        /// <summary>
+        /// ข้อมูลที่ "หน้าตาเหมือน echo" แต่ CRC ถูกเป็นคำตอบได้ด้วย (FC10 คำตอบ 6 byte แรกเหมือนคำสั่ง)
+        /// → ถ้าสายเงียบนานเท่านี้ถือว่าเป็นคำตอบจริง (มากกว่า latency ของ USB-serial ~16 ms)
+        /// </summary>
+        private const int EchoSettleMs = 50;
+
         /// <returns>เฟรมคำตอบที่ CRC ถูก หรือ null ถ้าหมดเวลา</returns>
         private byte[] ReadResponse(byte[] request, int expectedLength)
         {
             var buf = new byte[512];
             int len = 0;
+            string badFrame = null;
             var sw = Stopwatch.StartNew();
+            long lastByteAt = 0;
 
-            while (sw.ElapsedMilliseconds < TimeoutMs)
+            while (true)
             {
                 int available = port.BytesToRead;
-                if (available <= 0)
+                if (available > 0)
                 {
-                    Thread.Sleep(2);
-                    continue;
+                    len += port.Read(buf, len, Math.Min(available, buf.Length - len));
+                    lastByteAt = sw.ElapsedMilliseconds;
                 }
 
-                len += port.Read(buf, len, Math.Min(available, buf.Length - len));
-                if (len >= buf.Length) break;
-
-                // ตัวแปลงบางรุ่นส่งเสียงสะท้อน (echo) ของคำสั่งเรากลับมา → ตัดทิ้ง
-                if (len >= request.Length && StartsWith(buf, len, request))
+                bool timedOut = sw.ElapsedMilliseconds >= TimeoutMs;
+                bool idle = timedOut || sw.ElapsedMilliseconds - lastByteAt >= EchoSettleMs;
+                switch (ScanResponse(buf, ref len, request, expectedLength, idle, out byte[] frame, ref badFrame))
                 {
-                    Buffer.BlockCopy(buf, request.Length, buf, 0, len - request.Length);
-                    len -= request.Length;
+                    case ScanResult.Frame:
+                        return frame;
+                    case ScanResult.ExceptionFrame:
+                        throw new BoardException($"board ตอบ Error (exception code {frame[2]}: {ExceptionName(frame[2])})");
                 }
 
-                if (len >= 5 && buf[0] == request[0] && buf[1] == (request[1] | 0x80))
-                {
-                    if (Crc16(buf, 0, 3) == (buf[3] | (buf[4] << 8)))
-                        throw new BoardException($"board ตอบ Error (exception code {buf[2]}: {ExceptionName(buf[2])})");
-                }
+                if (timedOut) break;
+                if (available <= 0) Thread.Sleep(2);
+            }
 
-                if (len >= expectedLength)
-                {
-                    var resp = new byte[expectedLength];
-                    Buffer.BlockCopy(buf, 0, resp, 0, expectedLength);
-                    if (resp[0] != request[0] || resp[1] != request[1])
-                        throw new BoardException($"คำตอบไม่ใช่ของคำสั่งนี้ (มีอุปกรณ์อื่นคุยบนสายอยู่?): {Hex(resp)}", retryable: true);
-                    ushort crc = Crc16(resp, 0, expectedLength - 2);
-                    if (resp[expectedLength - 2] != (byte)crc || resp[expectedLength - 1] != (byte)(crc >> 8))
-                        throw new BoardException($"CRC ของคำตอบผิด: {Hex(resp)}", retryable: true);
-                    return resp;
-                }
+            if (badFrame != null)
+                throw new BoardException($"คำตอบเสีย (CRC ผิด / ไม่ใช่ของคำสั่งนี้): {badFrame}", retryable: true);
+            if (len > 0)
+            {
+                var rest = new byte[len];
+                Buffer.BlockCopy(buf, 0, rest, 0, len);
+                throw new BoardException($"board ตอบไม่ครบ: {Hex(rest)}", retryable: true);
             }
             return null;
         }
 
-        private static bool StartsWith(byte[] buf, int len, byte[] prefix)
+        internal enum ScanResult { NeedMore, Frame, ExceptionFrame }
+
+        /// <summary>
+        /// หาเฟรมคำตอบใน buffer (แยกออกมาให้ selftest ทดสอบได้)
+        ///  - ตัด echo ของคำสั่งเราทิ้ง — ถ้า echo ยังมาไม่ครบ (byte ทยอยเข้า) รอต่อ
+        ///  - byte ขยะนำหน้า (เช่น 00 ตอนสลับทิศทาง RS485) / เฟรม CRC ผิด → เลื่อนทิ้งทีละ byte แล้วหาต่อ
+        /// </summary>
+        /// <param name="lineIdle">สายเงียบแล้ว — ใช้ตัดสินกรณีข้อมูลเหมือน echo แต่ CRC ถูกเป็นคำตอบ</param>
+        /// <param name="badFrame">เฟรมเสียล่าสุดที่ทิ้งไป (ไว้แสดงใน Error)</param>
+        internal static ScanResult ScanResponse(byte[] buf, ref int len, byte[] request, int expectedLength,
+            bool lineIdle, out byte[] frame, ref string badFrame)
         {
-            if (len < prefix.Length) return false;
-            for (int i = 0; i < prefix.Length; i++) if (buf[i] != prefix[i]) return false;
-            return true;
+            frame = null;
+            byte slave = request[0], fc = request[1];
+
+            while (len > 0)
+            {
+                int same = 0;
+                while (same < len && same < request.Length && buf[same] == request[same]) same++;
+                if (same == request.Length)
+                {
+                    Shift(buf, ref len, request.Length); // echo ครบ → ตัดทิ้ง
+                    continue;
+                }
+                bool maybeEcho = same == len; // ทุก byte ที่มีตรงกับต้นคำสั่ง = อาจเป็น echo ที่ยังมาไม่ครบ
+
+                if (buf[0] != slave) { Shift(buf, ref len, 1); continue; }
+                if (len < 2) return ScanResult.NeedMore;
+
+                if (buf[1] == (fc | 0x80))
+                {
+                    if (len < 5) return ScanResult.NeedMore;
+                    if (CrcOk(buf, 5)) { frame = Take(buf, 5); return ScanResult.ExceptionFrame; }
+                    badFrame = Hex(Take(buf, 5));
+                    Shift(buf, ref len, 1);
+                    continue;
+                }
+                if (buf[1] != fc) { Shift(buf, ref len, 1); continue; }
+
+                if (len < expectedLength) return ScanResult.NeedMore;
+                if (CrcOk(buf, expectedLength))
+                {
+                    if (maybeEcho && !lineIdle) return ScanResult.NeedMore;
+                    frame = Take(buf, expectedLength);
+                    return ScanResult.Frame;
+                }
+                if (maybeEcho) return ScanResult.NeedMore;
+                badFrame = Hex(Take(buf, expectedLength));
+                Shift(buf, ref len, 1);
+            }
+            return ScanResult.NeedMore;
+        }
+
+        private static bool CrcOk(byte[] buf, int length)
+        {
+            ushort crc = Crc16(buf, 0, length - 2);
+            return buf[length - 2] == (byte)crc && buf[length - 1] == (byte)(crc >> 8);
+        }
+
+        private static byte[] Take(byte[] buf, int count)
+        {
+            var r = new byte[count];
+            Buffer.BlockCopy(buf, 0, r, 0, count);
+            return r;
+        }
+
+        private static void Shift(byte[] buf, ref int len, int count)
+        {
+            Buffer.BlockCopy(buf, count, buf, 0, len - count);
+            len -= count;
         }
 
         private static string ExceptionName(byte code)

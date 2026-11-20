@@ -40,6 +40,7 @@ namespace Board_Burner
 
                 // ให้ตรวจจับได้เมื่อสาย LAN หลุดหรือ Scanner ดับ
                 newClient.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+                SetFastKeepAlive(newClient.Client);
             }
             catch
             {
@@ -101,6 +102,21 @@ namespace Board_Burner
                 Disconnect();
                 Disconnected?.Invoke();
             }
+        }
+
+        /// <summary>
+        /// ค่า KeepAlive ปกติของ Windows = เริ่มเช็กหลังเงียบ 2 ชั่วโมง → สายหลุด / Scanner ดับ ไฟยังเขียวนานมาก
+        /// ตั้งเป็น: เงียบ 5 วินาทีเริ่มเช็ก, เช็กซ้ำทุก 1 วินาที (Windows ลอง 10 ครั้ง) → รู้ว่าหลุดภายใน ~15 วินาที
+        /// </summary>
+        private static void SetFastKeepAlive(Socket socket)
+        {
+            const uint idleMs = 5000, intervalMs = 1000;
+            var values = new byte[12]; // struct tcp_keepalive { onoff, keepalivetime, keepaliveinterval }
+            BitConverter.GetBytes(1u).CopyTo(values, 0);
+            BitConverter.GetBytes(idleMs).CopyTo(values, 4);
+            BitConverter.GetBytes(intervalMs).CopyTo(values, 8);
+            try { socket.IOControl(IOControlCode.KeepAliveValues, values, null); }
+            catch { /* ตั้งไม่ได้ → ใช้ KeepAlive ปกติ */ }
         }
 
         // Error จากฝั่งผู้รับ Event ต้องไม่ทำให้ Loop อ่านข้อมูลหยุด

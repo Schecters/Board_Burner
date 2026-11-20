@@ -69,6 +69,39 @@ namespace Board_Burner
             CheckAddr("X1.0", 24592, PlcArea.InputBit);
             Check("address ผิด", !PlcClient.TryParseAddress("Q12", out _, out _), null);
 
+            // แยกคำตอบ RTU: echo / byte ขยะ / byte ทยอยเข้า
+            byte[] rq99 = BoardRtuClient.BuildReadHolding(1, 99, 1);
+            byte[] rs99 = Bytes("01 03 02 01 07 F8 16");
+            byte[] rqSn = BoardRtuClient.BuildWriteMultiple(1, 0, BoardOperations.EncodeSn("AFB0612LBA02A026B392138 Y", 32, true));
+            byte[] rsSn = BoardRtuClient.AppendCrc(rqSn.Take(6).ToArray());
+            byte[] exc = BoardRtuClient.AppendCrc(new byte[] { 1, 0x90, 2 });
+            foreach (int chunk in new[] { 1, 3, 7, 200 })
+            {
+                CheckScan($"FC03 ไม่มี echo (ทีละ {chunk})", rq99, 7, rs99, chunk, BoardRtuClient.ScanResult.Frame, rs99);
+                CheckScan($"FC03 + echo (ทีละ {chunk})", rq99, 7, rq99.Concat(rs99).ToArray(), chunk, BoardRtuClient.ScanResult.Frame, rs99);
+                CheckScan($"FC03 + ขยะ 00 นำหน้า (ทีละ {chunk})", rq99, 7, new byte[] { 0, 0xFF }.Concat(rs99).ToArray(), chunk, BoardRtuClient.ScanResult.Frame, rs99);
+                CheckScan($"FC10 ไม่มี echo (ทีละ {chunk})", rqSn, 8, rsSn, chunk, BoardRtuClient.ScanResult.Frame, rsSn);
+                CheckScan($"FC10 + echo (ทีละ {chunk})", rqSn, 8, rqSn.Concat(rsSn).ToArray(), chunk, BoardRtuClient.ScanResult.Frame, rsSn);
+                CheckScan($"FC10 + echo + ขยะ (ทีละ {chunk})", rqSn, 8, new byte[] { 0 }.Concat(rqSn).Concat(new byte[] { 0 }).Concat(rsSn).ToArray(), chunk, BoardRtuClient.ScanResult.Frame, rsSn);
+                CheckScan($"FC10 exception + echo (ทีละ {chunk})", rqSn, 8, rqSn.Concat(exc).ToArray(), chunk, BoardRtuClient.ScanResult.ExceptionFrame, exc);
+            }
+            byte[] badCrc = (byte[])rs99.Clone();
+            badCrc[6] ^= 0xFF;
+            CheckScan("FC03 CRC ผิด → ไม่รับ", rq99, 7, badCrc, 200, BoardRtuClient.ScanResult.NeedMore, null);
+            CheckScan("FC10 echo มาครึ่งเดียว → รอ", rqSn, 8, rqSn.Take(30).ToArray(), 200, BoardRtuClient.ScanResult.NeedMore, null);
+
+            // SnInbox: SN มาก่อน Trigger / ซ้ำชิ้นก่อน
+            var inbox = new SnInbox();
+            Check("inbox: มาก่อน Arm → เก็บ", inbox.Post("SN1") == SnPostResult.Stored, null);
+            Check("inbox: Arm ใช้ SN ที่มาก่อน", inbox.Arm(2000).Sn == "SN1", null);
+            Check("inbox: ได้แล้วรับซ้ำไม่ได้", inbox.Post("SN2") == SnPostResult.Ignored, null);
+            inbox.Disarm();
+            Check("inbox: สแกนชิ้นเดิมซ้ำหลังจบ → ไม่ใช้", inbox.Post("SN1") == SnPostResult.Ignored, null);
+            inbox.Post("SN3");
+            Check("inbox: ปิดรับ SN มาก่อน (0 ms) → ไม่ใช้", inbox.Arm(0).Sn == null, null);
+            Check("inbox: Arm แล้วรับ SN ใหม่", inbox.Post("SN4") == SnPostResult.Taken, null);
+            inbox.Disarm();
+
             // ค่าตั้ง: Save → Load ต้องได้ค่าเดิม
             string tmp = Path.Combine(Path.GetTempPath(), "board_burner_selftest.cfg");
             var s = new AppSettings { PlcIp = "10.1.2.3", TriggerAddress = "M100", ResultOkValue = 7, Parity = System.IO.Ports.Parity.Odd, SnSwapBytes = false, CheckExpectedValue = "" };
@@ -116,6 +149,31 @@ namespace Board_Burner
         {
             byte[] b = hex.Split(' ').Select(x => Convert.ToByte(x, 16)).ToArray();
             return Enumerable.Range(0, b.Length / 2).Select(i => (ushort)((b[i * 2] << 8) | b[i * 2 + 1])).ToArray();
+        }
+
+        private static byte[] Bytes(string hex) => hex.Split(' ').Select(x => Convert.ToByte(x, 16)).ToArray();
+
+        /// <summary>ป้อน byte ทีละ chunk เหมือนอ่านจาก COM (สายยังไม่เงียบ) แล้วสุดท้ายถือว่าสายเงียบ</summary>
+        private static void CheckScan(string name, byte[] request, int expectedLength, byte[] stream, int chunk,
+            BoardRtuClient.ScanResult want, byte[] wantFrame)
+        {
+            var buf = new byte[512];
+            int len = 0, pos = 0;
+            string bad = null;
+            BoardRtuClient.ScanResult r = BoardRtuClient.ScanResult.NeedMore;
+            byte[] frame = null;
+            while (pos < stream.Length && r == BoardRtuClient.ScanResult.NeedMore)
+            {
+                int n = Math.Min(chunk, stream.Length - pos);
+                Buffer.BlockCopy(stream, pos, buf, len, n);
+                pos += n;
+                len += n;
+                r = BoardRtuClient.ScanResponse(buf, ref len, request, expectedLength, false, out frame, ref bad);
+            }
+            if (r == BoardRtuClient.ScanResult.NeedMore)
+                r = BoardRtuClient.ScanResponse(buf, ref len, request, expectedLength, true, out frame, ref bad);
+            bool ok = r == want && (wantFrame == null || (frame != null && frame.SequenceEqual(wantFrame)));
+            Check("scan: " + name, ok, $"{r} {(frame == null ? "" : BoardRtuClient.Hex(frame))}");
         }
 
         private static void Expect(string name, byte[] actual, string expectedHex)

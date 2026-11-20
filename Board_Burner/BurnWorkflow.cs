@@ -12,6 +12,7 @@ namespace Board_Burner
     ///   รอ Trigger (M3031) 0→1 → เช็ก board (reg 99) → Result (D100) = OK → ล้าง board 17 คำสั่ง
     ///   → รอ SN จาก Keyence → เขียน SN + อ่านกลับตรวจ → Done (M3030) = 1 → รอ Trigger = 0 (PLC เคลียร์เอง)
     ///   ผิดพลาดทุกจุด → Result = Error (2) → Done = 1
+    ///   แจ้ง PLC ไม่สำเร็จ (PLC หลุด) → จำไว้ เขียนซ้ำเมื่อต่อได้ ตราบที่ Trigger ยังเป็น 1 (ชิ้นเดิม) — กัน PLC รอ Done ค้าง
     /// </summary>
     public sealed class BurnWorkflow
     {
@@ -19,6 +20,15 @@ namespace Board_Burner
         private readonly BoardOperations board;
         private readonly SnInbox inbox;
         private readonly Func<AppSettings> settings;
+
+        /// <summary>สัญญาณที่ยังแจ้ง PLC ไม่สำเร็จ (null = ไม่มี)</summary>
+        private PlcSignal pendingSignal;
+
+        private sealed class PlcSignal
+        {
+            public int? Result;   // null = ไม่ต้องเขียน Result (เขียนไปแล้ว)
+            public string Text;   // ไว้แสดงใน Log
+        }
 
         public event Action<string, StepKind> StepChanged;
         public event Action<string> Log;
@@ -47,7 +57,9 @@ namespace Board_Burner
 
                     if (!plc.IsConnected)
                     {
-                        Step("PLC ไม่ได้เชื่อมต่อ — รอต่อใหม่", StepKind.Error);
+                        Step(pendingSignal != null
+                            ? "PLC ไม่ได้เชื่อมต่อ — รอต่อใหม่เพื่อแจ้งผล " + pendingSignal.Text
+                            : "PLC ไม่ได้เชื่อมต่อ — รอต่อใหม่", StepKind.Error);
                         waitingShown = false;
                         await Task.Delay(1000, ct).ConfigureAwait(false);
                         continue;
@@ -65,11 +77,36 @@ namespace Board_Burner
                         continue;
                     }
 
+                    if (pendingSignal != null)
+                    {
+                        if (trigger && prevTrigger)
+                        {
+                            // ยังเป็นชิ้นเดิม → แจ้งผลซ้ำ
+                            if (await TrySignalAsync(s, pendingSignal).ConfigureAwait(false))
+                            {
+                                Log?.Invoke("แจ้งผลให้ PLC ซ้ำสำเร็จ (" + pendingSignal.Text + ")");
+                                pendingSignal = null;
+                                Step($"รอ PLC เคลียร์ {s.TriggerAddress} = 0", StepKind.Waiting);
+                            }
+                            else
+                            {
+                                await Task.Delay(1000, ct).ConfigureAwait(false);
+                                continue;
+                            }
+                        }
+                        else
+                        {
+                            // PLC เคลียร์ Trigger ไปแล้ว (จัดการชิ้นนั้นเอง) → ห้ามเขียน Done ให้ชิ้นถัดไป
+                            Log?.Invoke($"{s.TriggerAddress} = 0 แล้ว → ยกเลิกการแจ้งผลซ้ำ ({pendingSignal.Text})");
+                            pendingSignal = null;
+                        }
+                    }
+
                     if (trigger && !prevTrigger)
                     {
                         prevTrigger = true;
                         await RunCycleAsync(s, ct).ConfigureAwait(false);
-                        Step($"รอ PLC เคลียร์ {s.TriggerAddress} = 0", StepKind.Waiting);
+                        if (pendingSignal == null) Step($"รอ PLC เคลียร์ {s.TriggerAddress} = 0", StepKind.Waiting);
                         waitingShown = false;
                     }
                     else if (!trigger)
@@ -89,6 +126,7 @@ namespace Board_Burner
             finally
             {
                 inbox.Disarm();
+                if (pendingSignal != null) Log?.Invoke("หยุด Auto ขณะยังแจ้งผลให้ PLC ไม่สำเร็จ (" + pendingSignal.Text + ")");
                 Log?.Invoke("หยุด Auto");
             }
         }
@@ -98,8 +136,13 @@ namespace Board_Burner
             var sw = Stopwatch.StartNew();
             string sn = "";
             string stage = "";
-            inbox.Arm(); // รับเฉพาะ SN ที่สแกนหลัง Trigger ของชิ้นนี้
+            bool ok = false;
+            string reason = "";
+
+            // รับเฉพาะ SN ของชิ้นนี้ (หลัง Trigger หรือมาก่อน Trigger ไม่เกิน SnEarlyAcceptMs)
+            var early = inbox.Arm(s.SnEarlyAcceptMs);
             Log?.Invoke($"{s.TriggerAddress} = 1 → เริ่มชิ้นใหม่");
+            if (early.Sn != null) Log?.Invoke($"ใช้ SN ที่สแกนมาก่อน Trigger {early.AgeMs} ms: {early.Sn}");
 
             try
             {
@@ -138,13 +181,7 @@ namespace Board_Burner
                     string readBack = await board.ReadSnAsync().ConfigureAwait(false);
                     if (readBack != sn) throw new BoardException($"อ่านกลับได้ \"{readBack}\" ไม่ตรงกับ \"{sn}\"");
                 }
-
-                stage = $"เขียน {s.DoneAddress}";
-                await plc.WriteValueAsync(s.DoneAddress, 1).ConfigureAwait(false);
-                Log?.Invoke($"{s.DoneAddress} = 1 (สำเร็จ, {sw.ElapsedMilliseconds} ms)");
-
-                Step($"OK  {sn}", StepKind.Ok);
-                Finish(s, sn, true, "", sw);
+                ok = true;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -153,36 +190,54 @@ namespace Board_Burner
             }
             catch (Exception ex)
             {
-                string reason = $"{stage}: {ex.Message}";
+                reason = $"{stage}: {ex.Message}";
                 Log?.Invoke("ผิดพลาด → " + reason);
-                Step("ERROR  " + reason, StepKind.Error);
-                await SignalErrorAsync(s).ConfigureAwait(false);
-                Finish(s, sn, false, reason, sw);
             }
             finally
             {
                 inbox.Disarm();
             }
+
+            // แจ้ง PLC แยกจากงาน board — แจ้งไม่สำเร็จไม่ทำให้ชิ้นที่ Burn ผ่านกลายเป็น ERROR
+            var signal = ok
+                ? new PlcSignal { Result = null, Text = $"OK → {s.DoneAddress} = 1" }
+                : new PlcSignal { Result = s.ResultErrorValue, Text = $"ERROR → {s.ResultAddress} = {s.ResultErrorValue}, {s.DoneAddress} = 1" };
+            bool signaled = await TrySignalAsync(s, signal).ConfigureAwait(false);
+            if (signaled)
+            {
+                Log?.Invoke(signal.Text + $" ({sw.ElapsedMilliseconds} ms)");
+            }
+            else
+            {
+                pendingSignal = signal;
+                Log?.Invoke("จะแจ้งผลซ้ำเมื่อต่อ PLC ได้ (ถ้า Trigger ยังเป็น 1)");
+            }
+
+            string logReason = reason;
+            if (!signaled) logReason = (logReason.Length > 0 ? logReason + " / " : "") + "แจ้ง PLC ไม่สำเร็จในครั้งแรก";
+
+            if (ok) Step(signaled ? $"OK  {sn}" : $"OK  {sn}  (รอแจ้ง PLC)", signaled ? StepKind.Ok : StepKind.Error);
+            else Step("ERROR  " + reason, StepKind.Error);
+
+            RunLog.AppendResult(s.LogFolder, sn, ok, logReason, sw.ElapsedMilliseconds);
+            CycleFinished?.Invoke(sn, ok, reason);
         }
 
-        private async Task SignalErrorAsync(AppSettings s)
+        /// <returns>true = เขียนครบ</returns>
+        private async Task<bool> TrySignalAsync(AppSettings s, PlcSignal signal)
         {
             try
             {
-                await plc.WriteValueAsync(s.ResultAddress, s.ResultErrorValue).ConfigureAwait(false);
+                if (signal.Result.HasValue)
+                    await plc.WriteValueAsync(s.ResultAddress, signal.Result.Value).ConfigureAwait(false);
                 await plc.WriteValueAsync(s.DoneAddress, 1).ConfigureAwait(false);
-                Log?.Invoke($"{s.ResultAddress} = {s.ResultErrorValue}, {s.DoneAddress} = 1");
+                return true;
             }
             catch (Exception ex)
             {
-                Log?.Invoke($"แจ้ง Error ให้ PLC ไม่สำเร็จ: {ex.Message}");
+                Log?.Invoke($"แจ้งผลให้ PLC ไม่สำเร็จ ({signal.Text}): {ex.Message}");
+                return false;
             }
-        }
-
-        private void Finish(AppSettings s, string sn, bool ok, string reason, Stopwatch sw)
-        {
-            RunLog.AppendResult(s.LogFolder, sn, ok, reason, sw.ElapsedMilliseconds);
-            CycleFinished?.Invoke(sn, ok, reason);
         }
 
         private void Step(string text, StepKind kind) => StepChanged?.Invoke(text, kind);

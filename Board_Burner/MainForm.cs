@@ -496,8 +496,20 @@ namespace Board_Burner
         private void OnBarcode(string text)
         {
             // เรียกจาก Thread ของ Keyence
-            bool taken = inbox.Post(text);
-            AddLog(taken ? $"Keyence: {text}  → ใช้เป็น SN ของชิ้นนี้" : $"Keyence: {text}  (ไม่ได้รอ SN อยู่ — ไม่ใช้)");
+            switch (inbox.Post(text))
+            {
+                case SnPostResult.Taken:
+                    AddLog($"Keyence: {text}  → ใช้เป็น SN ของชิ้นนี้");
+                    break;
+                case SnPostResult.Stored:
+                    AddLog(IsAutoRunning && settings.SnEarlyAcceptMs > 0
+                        ? $"Keyence: {text}  (ยังไม่มี Trigger — เก็บไว้ ใช้ถ้า Trigger มาภายใน {settings.SnEarlyAcceptMs} ms)"
+                        : $"Keyence: {text}  (ไม่ได้รอ SN อยู่ — ไม่ใช้)");
+                    break;
+                default:
+                    AddLog($"Keyence: {text}  (ชิ้นนี้ได้ SN แล้ว / ซ้ำกับชิ้นก่อน — ไม่ใช้)");
+                    break;
+            }
             if (!IsAutoRunning) Ui(() => txtSn.Text = text);
         }
 
