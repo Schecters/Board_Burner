@@ -681,7 +681,7 @@ namespace Board_Burner
             AppSettings s = settings;
 
             SetConn(lampPlc, lblPlcInfo, btnPlc, plc.IsConnected, connectingPlc,
-                $"{s.PlcIp}:{s.PlcPort}  ({s.TriggerAddress} / {s.ResultAddress} / {s.DoneAddress})");
+                $"{s.PlcIp}:{s.PlcPort}  ({s.TriggerAddress} / {s.ResultAddress} / {s.BurnResultAddress} / {s.DoneAddress})");
             SetConn(lampBoard, lblBoardInfo, btnBoard, rtu.IsOpen, false,
                 $"{s.ComPort}  {s.BaudRate} {s.DataBits}{s.Parity.ToString()[0]}{(s.StopBits == System.IO.Ports.StopBits.Two ? 2 : 1)}  slave {s.BoardSlaveId}");
             SetConn(lampKeyence, lblKeyenceInfo, btnKeyence, keyence.IsConnected, connectingKeyence,

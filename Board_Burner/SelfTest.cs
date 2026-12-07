@@ -104,11 +104,11 @@ namespace Board_Burner
 
             // ค่าตั้ง: Save → Load ต้องได้ค่าเดิม
             string tmp = Path.Combine(Path.GetTempPath(), "board_burner_selftest.cfg");
-            var s = new AppSettings { PlcIp = "10.1.2.3", TriggerAddress = "M100", ResultOkValue = 7, Parity = System.IO.Ports.Parity.Odd, SnSwapBytes = false, CheckExpectedValue = "" };
+            var s = new AppSettings { PlcIp = "10.1.2.3", TriggerAddress = "M100", ResultOkValue = 7, BurnResultAddress = "D300", Parity = System.IO.Ports.Parity.Odd, SnSwapBytes = false, CheckExpectedValue = "" };
             s.Save(tmp);
             AppSettings l = AppSettings.Load(tmp);
             File.Delete(tmp);
-            Check("settings round-trip", l.PlcIp == "10.1.2.3" && l.TriggerAddress == "M100" && l.ResultOkValue == 7
+            Check("settings round-trip", l.PlcIp == "10.1.2.3" && l.TriggerAddress == "M100" && l.ResultOkValue == 7 && l.BurnResultAddress == "D300"
                 && l.Parity == System.IO.Ports.Parity.Odd && !l.SnSwapBytes && l.CheckExpectedValue == "", null);
             Check("default settings valid", new AppSettings().Validate() == null, new AppSettings().Validate());
 

@@ -47,6 +47,15 @@ namespace Board_Burner
         [Category("2. PLC Address"), DisplayName("Result: ค่า Error"), Description("ค่าที่เขียนลง Result เมื่อผิดพลาด (board ไม่ตอบ / ไม่ได้ SN / Burn ไม่ผ่าน)")]
         public int ResultErrorValue { get; set; } = 2;
 
+        [Category("2. PLC Address"), DisplayName("Burn Result (ผล Burn)"), Description("เขียนผลตอนจบชิ้น: ค่า OK เมื่อ Burn SN ผ่าน / ค่า Error เมื่อ Burn ไม่ได้ (ผิดพลาดขั้นไหนก็ได้) (เช่น D200)")]
+        public string BurnResultAddress { get; set; } = "D200";
+
+        [Category("2. PLC Address"), DisplayName("Burn Result: ค่า OK"), Description("ค่าที่เขียนลง Burn Result เมื่อ Burn SN ผ่าน")]
+        public int BurnResultOkValue { get; set; } = 1;
+
+        [Category("2. PLC Address"), DisplayName("Burn Result: ค่า Error"), Description("ค่าที่เขียนลง Burn Result เมื่อ Burn ไม่ได้")]
+        public int BurnResultErrorValue { get; set; } = 2;
+
         // ---------------- Board COM ----------------
         [Category("3. Board COM (RS485)"), DisplayName("COM Port"), Description("พอร์ตของตัวแปลง RS232/RS485")]
         [TypeConverter(typeof(ComPortConverter))]
@@ -137,6 +146,7 @@ namespace Board_Burner
             var errors = new List<string>();
             if (!PlcClient.TryParseAddress(TriggerAddress, out _, out _)) errors.Add($"Trigger address '{TriggerAddress}' ไม่ถูกต้อง");
             if (!PlcClient.TryParseAddress(ResultAddress, out _, out var rt) || rt == PlcArea.InputBit) errors.Add($"Result address '{ResultAddress}' ไม่ถูกต้อง (ต้องเป็น D หรือ M/Y)");
+            if (!PlcClient.TryParseAddress(BurnResultAddress, out _, out var bt) || bt == PlcArea.InputBit) errors.Add($"Burn Result address '{BurnResultAddress}' ไม่ถูกต้อง (ต้องเป็น D หรือ M/Y)");
             if (!PlcClient.TryParseAddress(DoneAddress, out _, out var dt) || dt == PlcArea.InputBit) errors.Add($"Done address '{DoneAddress}' ไม่ถูกต้อง (ต้องเป็น M/Y หรือ D)");
             if (PlcPort <= 0 || PlcPort > 65535) errors.Add("PLC Port ต้องอยู่ระหว่าง 1-65535");
             if (KeyencePort <= 0 || KeyencePort > 65535) errors.Add("Keyence Port ต้องอยู่ระหว่าง 1-65535");

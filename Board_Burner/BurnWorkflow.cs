@@ -10,8 +10,9 @@ namespace Board_Burner
     /// <summary>
     /// Flow อัตโนมัติ (1 รอบ Trigger = 1 ชิ้น):
     ///   รอ Trigger (M3031) 0→1 → เช็ก board (reg 99) → Result (D100) = OK → ล้าง board 17 คำสั่ง
-    ///   → รอ SN จาก Keyence → เขียน SN + อ่านกลับตรวจ → Done (M3030) = 1 → รอ Trigger = 0 (PLC เคลียร์เอง)
-    ///   ผิดพลาดทุกจุด → Result = Error (2) → Done = 1
+    ///   → รอ SN จาก Keyence → เขียน SN + อ่านกลับตรวจ → Burn Result (D200) = OK (1) → Done (M3030) = 1
+    ///   → รอ Trigger = 0 (PLC เคลียร์เอง)
+    ///   ผิดพลาดทุกจุด → Result = Error (2), Burn Result = Error (2) → Done = 1
     ///   แจ้ง PLC ไม่สำเร็จ (PLC หลุด) → จำไว้ เขียนซ้ำเมื่อต่อได้ ตราบที่ Trigger ยังเป็น 1 (ชิ้นเดิม) — กัน PLC รอ Done ค้าง
     /// </summary>
     public sealed class BurnWorkflow
@@ -27,6 +28,7 @@ namespace Board_Burner
         private sealed class PlcSignal
         {
             public int? Result;   // null = ไม่ต้องเขียน Result (เขียนไปแล้ว)
+            public int BurnResult;
             public string Text;   // ไว้แสดงใน Log
         }
 
@@ -200,8 +202,10 @@ namespace Board_Burner
 
             // แจ้ง PLC แยกจากงาน board — แจ้งไม่สำเร็จไม่ทำให้ชิ้นที่ Burn ผ่านกลายเป็น ERROR
             var signal = ok
-                ? new PlcSignal { Result = null, Text = $"OK → {s.DoneAddress} = 1" }
-                : new PlcSignal { Result = s.ResultErrorValue, Text = $"ERROR → {s.ResultAddress} = {s.ResultErrorValue}, {s.DoneAddress} = 1" };
+                ? new PlcSignal { Result = null, BurnResult = s.BurnResultOkValue,
+                    Text = $"OK → {s.BurnResultAddress} = {s.BurnResultOkValue}, {s.DoneAddress} = 1" }
+                : new PlcSignal { Result = s.ResultErrorValue, BurnResult = s.BurnResultErrorValue,
+                    Text = $"ERROR → {s.ResultAddress} = {s.ResultErrorValue}, {s.BurnResultAddress} = {s.BurnResultErrorValue}, {s.DoneAddress} = 1" };
             bool signaled = await TrySignalAsync(s, signal).ConfigureAwait(false);
             if (signaled)
             {
@@ -230,6 +234,7 @@ namespace Board_Burner
             {
                 if (signal.Result.HasValue)
                     await plc.WriteValueAsync(s.ResultAddress, signal.Result.Value).ConfigureAwait(false);
+                await plc.WriteValueAsync(s.BurnResultAddress, signal.BurnResult).ConfigureAwait(false);
                 await plc.WriteValueAsync(s.DoneAddress, 1).ConfigureAwait(false);
                 return true;
             }
